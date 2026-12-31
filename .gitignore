@@ -1,0 +1,15 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+src-tauri/target/
+src-tauri/gen/
+src-tauri/.tauri-apk-override.json
+android/
+apk-input/
+release-artifacts/
+

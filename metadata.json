@@ -1,0 +1,6 @@
+{
+  "name": "PHYSICS LAB 3 — المختبر التفاعلي",
+  "description": "مختبر الفيزياء التفاعلي ثلاثي الأبعاد لطلاب الثالث المتوسط في العراق وفق ملزمة فيزياء 2027 للدكتور أحمد إبراهيم.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

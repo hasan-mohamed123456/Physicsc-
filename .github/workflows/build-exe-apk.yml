@@ -1,0 +1,201 @@
+name: Build EXE & APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Android APK (Capacitor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK (API 35)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Install dependencies
+        run: |
+          npm install --legacy-peer-deps
+          npm install --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npm install --legacy-peer-deps @capacitor-community/text-to-speech || echo "Skipping native TTS plugin fallback"
+
+      - name: Build web app
+        env:
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          DISABLE_PWA: 'true'
+        run: npm run build
+
+      - name: Sync Capacitor Android project
+        run: |
+          rm -rf android
+          npx cap add android
+          mkdir -p assets
+          cp public/icon-512.png assets/icon-only.png
+          cp public/icon-512.png assets/icon-foreground.png
+          cp public/icon-512.png assets/icon-background.png
+          npx --yes @capacitor/assets@3 generate --android \
+            --iconBackgroundColor '#071120' \
+            --iconBackgroundColorDark '#071120' \
+            --splashBackgroundColor '#071120' \
+            --splashBackgroundColorDark '#071120' || echo "Skipping @capacitor/assets fallback"
+          npx cap sync android
+
+      - name: Build Android Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Build Signed Release APK (when keystore secrets are configured)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > android/app/release-keystore.jks
+            cd android
+            ./gradlew assembleRelease --no-daemon \
+              -Pandroid.injected.signing.store.file=release-keystore.jks \
+              -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$KEY_PASS"
+          else
+            echo "Signing secrets not set; skipping release APK and exporting debug APK."
+          fi
+
+      - name: Collect APK artifacts
+        run: |
+          mkdir -p release-artifacts
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-artifacts/PHYSICS-LAB-android-debug.apk
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk release-artifacts/PHYSICS-LAB-android-release.apk
+          fi
+          ls -lh release-artifacts/
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PHYSICS-LAB-Android-APK
+          path: release-artifacts/*.apk
+          if-no-files-found: error
+          retention-days: 90
+
+  build-windows-exe:
+    name: Windows EXE (Converted from APK via Tauri v2)
+    needs:
+      - build-android-apk
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          cache-on-failure: false
+
+      - name: Install dependencies
+        run: |
+          npm install --legacy-peer-deps
+          npm install --legacy-peer-deps -D @tauri-apps/cli@2
+
+      - name: Download freshly built Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: PHYSICS-LAB-Android-APK
+          path: apk-input
+
+      - name: Extract exact web bundle from APK into dist/
+        run: |
+          rm -rf dist release-artifacts src-tauri/target/release/bundle src-tauri/target/release/physics-lab.exe
+          node scripts/apk-to-exe.mjs --extract-only apk-input/PHYSICS-LAB-android-debug.apk
+
+      - name: Ensure Tauri icons exist
+        run: |
+          if [ ! -f src-tauri/icons/icon.ico ]; then
+            npx tauri icon public/icon-512.png
+          else
+            echo "Using committed rounded icons in src-tauri/icons/"
+          fi
+
+      - name: Build Windows EXE directly from APK web bundle (NSIS)
+        run: |
+          cargo clean --manifest-path src-tauri/Cargo.toml -p physics-lab --release || true
+          echo '{"build":{"beforeBuildCommand":"node scripts/apk-to-exe.mjs --verify-only"}}' > src-tauri/.tauri-apk-override.json
+          npx tauri build --bundles nsis --config src-tauri/.tauri-apk-override.json
+          rm -f src-tauri/.tauri-apk-override.json
+
+      - name: Collect EXE artifacts
+        run: |
+          mkdir -p release-artifacts
+          find src-tauri/target/release/bundle/nsis -maxdepth 1 -name '*.exe' -exec cp {} release-artifacts/PHYSICS-LAB-windows-setup.exe \;
+          if [ -f src-tauri/target/release/physics-lab.exe ]; then
+            cp src-tauri/target/release/physics-lab.exe release-artifacts/PHYSICS-LAB-windows-portable.exe
+          fi
+          ls -lh release-artifacts/
+          test "$(ls -A release-artifacts/*.exe 2>/dev/null | wc -l)" -gt 0
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PHYSICS-LAB-Windows-EXE
+          path: release-artifacts/*.exe
+          if-no-files-found: error
+          retention-days: 90
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-android-apk
+      - build-windows-exe
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create Release and attach EXE & APK
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

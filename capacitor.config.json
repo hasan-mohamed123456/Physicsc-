@@ -1,0 +1,12 @@
+{
+  "appId": "iq.edu.physicslab",
+  "appName": "PHYSICS LAB",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#071120",
+    "allowMixedContent": false
+  }
+}
